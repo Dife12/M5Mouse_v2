@@ -2,6 +2,7 @@
 #include <Wire.h>
 #include <BleMouse.h>
 #include "M5UnitPbHub.h"
+#include <MadgwickAHRS.h>
 
 // 初始化 BLE 鼠标 (设备名称, 制造商, 电量百分比)
 BleMouse bleMouse("XREAL Air Mouse", "M5Stack", 100);
@@ -11,14 +12,19 @@ M5UnitPbHub pbhub;
 #define BUTTON_CHANNEL 0 // Dual Button 连接至 CH0
 
 // 灵敏度与手感设置
-// 因为每 10ms (0.01s) 读取一次，直接将原本的增益系数乘好，减少浮点运算
-const float gainX = 25.0 * 0.01; 
-const float gainY = 15.0 * 0.01; 
+const float gainX = 25.0; 
+const float gainY = 15.0; 
 const int deadzone = 2; // 摇晃死区，过滤手抖
 
-// 校准用的零偏值
-float gyroOffsetZ = 0.0;
-float gyroOffsetY = 0.0;
+// Madgwick AHRS 滤波器
+Madgwick filter;
+
+// 记录上一帧的欧拉角
+float lastYaw = 0.0;
+float lastPitch = 0.0;
+
+// 时间控制变量
+unsigned long lastUpdate = 0;
 
 // AR 离合器状态（防手腕扭曲）
 bool isClutchActive = false; 
@@ -34,34 +40,20 @@ void setup() {
         while (1) delay(1);
     }
 
+    // 初始化 Madgwick 滤波器 (100Hz 采样率)
+    filter.begin(100);
+
     M5.Lcd.clear(BLACK);
     M5.Lcd.setTextColor(WHITE, BLACK);
     M5.Lcd.setTextSize(2);
-    M5.Lcd.setCursor(10, 10);
-    M5.Lcd.println("Calibrating IMU...");
-    M5.Lcd.println("Do not move!");
-
-    // 陀螺仪零点校准
-    float gx, gy, gz;
-    int calibrationSamples = 100;
-    for (int i = 0; i < calibrationSamples; i++) {
-        M5.IMU.getGyroData(&gx, &gy, &gz);
-        gyroOffsetZ += gz;
-        gyroOffsetY += gy;
-        delay(10);
-    }
-    gyroOffsetZ /= calibrationSamples;
-    gyroOffsetY /= calibrationSamples;
-
-    // 启动蓝牙鼠标服务
-    bleMouse.begin();
-
-    M5.Lcd.clear(BLACK);
     M5.Lcd.setCursor(10, 10);
     M5.Lcd.println("XREAL Mouse Ready!");
     M5.Lcd.setTextSize(1);
     M5.Lcd.setCursor(10, 40);
     M5.Lcd.println("Waiting for Bluetooth connection...");
+
+    // 启动蓝牙鼠标服务
+    bleMouse.begin();
 }
 
 void loop() {
@@ -102,30 +94,52 @@ void loop() {
             }
         }
 
-        // 3. 读取陀螺仪数据并计算位移
-        if (!isClutchActive) {
+        // 3. 以 100Hz 固定频率读取 IMU 数据并更新滤波器
+        if (millis() - lastUpdate >= 10) {
+            lastUpdate = millis();
+
+            // 读取加速度和陀螺仪数据
+            float ax, ay, az;
             float gx, gy, gz;
+            M5.IMU.getAccelData(&ax, &ay, &az);
             M5.IMU.getGyroData(&gx, &gy, &gz);
 
-            // 减去校准补偿
-            float gz_cal = gz - gyroOffsetZ;
-            float gy_cal = gy - gyroOffsetY;
+            // 更新 Madgwick 滤波器
+            filter.updateIMU(gx, gy, gz, ax, ay, az);
 
-            // 直接将角速度转换为鼠标相对位移 (Delta)
-            int8_t deltaX = -(gz_cal * gainX);
-            int8_t deltaY = -(gy_cal * gainY);
+            // 获取当前欧拉角
+            float yaw = filter.getYaw();
+            float pitch = filter.getPitch();
 
-            // 过滤手抖死区
-            if (abs(deltaX) < deadzone) deltaX = 0;
-            if (abs(deltaY) < deadzone) deltaY = 0;
+            // 如果离合键按下，同步 lastYaw 和 lastPitch
+            if (isClutchActive) {
+                lastYaw = yaw;
+                lastPitch = pitch;
+            } else {
+                // 计算角度差值
+                float deltaYaw = yaw - lastYaw;
+                float deltaPitch = pitch - lastPitch;
 
-            // 如果有移动，则发送报告
-            if (deltaX != 0 || deltaY != 0) {
-                bleMouse.move(deltaX, deltaY, 0); 
+                // 处理万向节死锁/跨界问题
+                if (deltaYaw > 180) deltaYaw -= 360;
+                else if (deltaYaw < -180) deltaYaw += 360;
+
+                // 应用灵敏度增益和死区过滤
+                int8_t deltaX = -(deltaYaw * gainX);
+                int8_t deltaY = -(deltaPitch * gainY);
+
+                if (abs(deltaX) < deadzone) deltaX = 0;
+                if (abs(deltaY) < deadzone) deltaY = 0;
+
+                // 发送鼠标移动报告
+                if (deltaX != 0 || deltaY != 0) {
+                    bleMouse.move(deltaX, deltaY, 0);
+                }
+
+                // 更新上一帧角度
+                lastYaw = yaw;
+                lastPitch = pitch;
             }
         }
     }
-    
-    // 维持约 100Hz 的刷新率，保证光标顺滑
-    delay(10); 
 }
